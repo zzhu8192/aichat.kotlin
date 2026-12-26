@@ -39,7 +39,7 @@ interface CommandReports {
         return if (!c.enabled) "off (compact_enabled: false)"
         else {
             val trigger = listOfNotNull(
-                runner.target.model.maxInputTokens?.let { w ->
+                runner.effectiveMaxInputTokens?.let { w ->
                     "${c.thresholdPercent}% of $w (${w * c.thresholdPercent / 100} tokens)"
                 },
                 c.absoluteThreshold?.let { t -> "or over $t tokens" }
@@ -133,7 +133,23 @@ interface CommandReports {
         // `--list`: this exists for scripts and shell completion, so an
         // unreachable endpoint is an error rather than a decorated note.
         "models-discover" -> {
-            val results = runner.config.discoverableClients.map { c -> c to kotllm.client.Models.list(c) }
+            val results = runner.config.discoverableClients.map { c ->
+                val isOllamaClient =
+                    kotllm.client.Provider.infer(c.kind, c.apiBase) == kotllm.client.Provider.Ollama
+                val listed = if (isOllamaClient) {
+                    kotllm.client.OllamaApi.tags(c).fold(
+                        onErr = { kotllm.client.Models.list(c) },
+                        onOk = { entries ->
+                            val chat = entries.filterNot { it.isLikelyEmbedding }
+                            val chosen = if (chat.isNotEmpty()) chat else entries
+                            ok(chosen.map { it.name })
+                        }
+                    )
+                } else {
+                    kotllm.client.Models.list(c)
+                }
+                c to listed
+            }
             val found = results.flatMap { (c, r) -> r.orNull()?.map { n -> "${c.id()}:$n" } ?: emptyList() }
             if (found.isNotEmpty()) ok(found)
             else err(
@@ -192,8 +208,24 @@ interface CommandReports {
         val provider =
             kotllm.client.Provider.infer(runner.target.client.kind, runner.target.client.apiBase)
         val support = when (provider) {
-            kotllm.client.Provider.Ollama ->
-                "ollama passes reasoning_effort through on /v1, for models that think at all"
+            kotllm.client.Provider.Ollama -> {
+                if (runner.isNativeOllama) {
+                    val info = runner.cachedOllamaInfo()
+                    val levels = info?.thinkingLevels?.takeIf { it.isNotEmpty() }
+                    when {
+                        info?.thinkingSupport == false ->
+                            "ollama /api/chat: ${runner.target.model.name} does not report thinking support (think parameter will be omitted)"
+                        levels != null ->
+                            "ollama /api/chat: native think enabled (model levels: ${levels.joinToString(", ")}; 'none' sends think: false)"
+                        info?.thinkingSupport == true ->
+                            "ollama /api/chat: native think supported ('none' sends think: false; active levels send think: true)"
+                        else ->
+                            "ollama /api/chat: native think sent ('none' -> false; active levels -> level or true)"
+                    }
+                } else {
+                    "ollama passes reasoning_effort through on /v1, for models that think at all"
+                }
+            }
             kotllm.client.Provider.AzureFoundry ->
                 "azure/openai reasoning models define this field; others ignore it"
             kotllm.client.Provider.Databricks ->
@@ -235,7 +267,12 @@ interface CommandReports {
         val c = runner.config
         val t = runner.target
         val s = runner.session
-        val window = t.model.maxInputTokens?.toString() ?: "unknown"
+        val window = if (runner.isOllama) {
+            val (ctx, source) = runner.effectiveOllamaNumCtx()
+            if (ctx != null) "$ctx ($source)" else "unknown"
+        } else {
+            t.model.maxInputTokens?.toString() ?: "unknown"
+        }
         val billed = s.billed()
         return """version           ${kotllm.util.BuildInfo.full()}
 model             ${t.id()}
@@ -258,7 +295,111 @@ context           ${s.turns()} turns, ${s.messages().size} messages${
         }
 compaction        ${compactionSummary(runner)}
 tokens billed     ${billed.promptTokens} in / ${billed.completionTokens} out
-cost (estimated)  ${costLine(runner)}""" + aliasLines(runner)
+cost (estimated)  ${costLine(runner)}""" + ollamaInfoLines(runner) + aliasLines(runner)
+    }
+
+    private fun ollamaInfoLines(runner: Runner): String {
+        if (!runner.isOllama) return ""
+        val o = runner.effectiveOllamaConfig
+        val apiMode = if (o.nativeApi) "native (/api/chat)" else "openai (/v1/chat/completions)"
+        val ka = o.keepAlive ?: "(server default)"
+        val info = runner.cachedOllamaInfo()
+        val caps = info?.capabilities?.takeIf { it.isNotEmpty() }?.sorted()?.joinToString(", ")
+        val spec = info?.specSummary()?.takeIf { it.isNotEmpty() }
+        val sb = StringBuilder()
+        sb.append("\nollama api        ").append(apiMode)
+        sb.append("\nollama options    no_truncate=${o.noTruncate}, keep_alive=$ka, warmup=${o.warmup}")
+        if (spec != null || caps != null) {
+            val detail = listOfNotNull(spec, caps?.let { "[$it]" }).joinToString(" ")
+            sb.append("\nollama model      ").append(detail)
+        }
+        return sb.toString()
+    }
+
+    fun ollamaStatusText(runner: Runner): String {
+        val t = runner.target
+        val o = runner.effectiveOllamaConfig
+        val root = kotllm.config.ClientConfig.ollamaRoot(t.client.apiBase)
+        val (numCtx, ctxSource) = runner.effectiveOllamaNumCtx()
+        val info = runner.cachedOllamaInfo() ?: runner.fetchOllamaInfo().orNull()
+        val (effCtx, effSource) = if (info != null) runner.effectiveOllamaNumCtx() else (numCtx to ctxSource)
+
+        val sb = StringBuilder()
+        fun row(label: String, value: String) {
+            sb.append("%-16s".format(label)).append(value).append('\n')
+        }
+
+        row("server", "$root (${t.client.id()})")
+        row("api", if (o.nativeApi) "native (/api/chat)" else "openai (/v1/chat/completions)")
+        row("model", t.model.name + (info?.specSummary()?.takeIf { it.isNotEmpty() }?.let { " ($it)" } ?: ""))
+        row(
+            "num_ctx",
+            "${effCtx?.let { kotllm.util.TokenLedger.commas(it) } ?: "server default"} ($effSource)"
+        )
+        row("no_truncate", if (o.noTruncate) "true (overflow triggers auto-compact)" else "false")
+        row("keep_alive", o.keepAlive ?: "(server default)")
+        row("lifecycle", "warmup=${o.warmup}, unload_on_swap=${o.unloadOnSwap}, unload_on_exit=${o.unloadOnExit}")
+        if (info != null && info.capabilities.isNotEmpty()) {
+            row("capabilities", info.capabilities.sorted().joinToString(", "))
+        }
+
+        sb.append('\n')
+        kotllm.client.OllamaApi.ps(t.client).fold(
+            onErr = { e -> sb.append(Ansi.Color.Yellow.on("loaded models: $e")).append('\n') },
+            onOk = { running -> sb.append(ollamaPsText(running)).append('\n') }
+        )
+        return sb.toString().trimEnd('\r', '\n')
+    }
+
+    fun ollamaInfoText(info: kotllm.client.OllamaModelInfo, runner: Runner): String {
+        val sb = StringBuilder()
+        fun row(label: String, value: String) {
+            sb.append("%-18s".format(label)).append(value).append('\n')
+        }
+
+        row("model", info.name)
+        info.family?.let { row("family", it) }
+        info.parameterSize?.let { row("parameters", it) }
+        info.quantizationLevel?.let { row("quantization", it) }
+        info.format?.let { row("format", it) }
+        info.contextLength?.let { row("native context", kotllm.util.TokenLedger.commas(it)) }
+        info.modelfileNumCtx?.let { row("modelfile num_ctx", kotllm.util.TokenLedger.commas(it)) }
+        val (effCtx, src) = kotllm.client.OllamaApi.resolveNumCtx(
+            sessionOverride = if (info.name == runner.target.model.name) runner.effectiveOllamaNumCtx().first.takeIf { runner.effectiveOllamaNumCtx().second == "session override" } else null,
+            modelMaxInput = runner.target.client.model(info.name)?.maxInputTokens,
+            ollamaCfg = runner.effectiveOllamaConfig,
+            info = info
+        )
+        effCtx?.let { row("effective num_ctx", "${kotllm.util.TokenLedger.commas(it)} ($src)") }
+        if (info.capabilities.isNotEmpty()) {
+            row("capabilities", info.capabilities.sorted().joinToString(", "))
+        }
+        info.thinkingLevels?.takeIf { it.isNotEmpty() }?.let {
+            row("thinking levels", it.joinToString(", "))
+        }
+        return sb.toString().trimEnd('\r', '\n')
+    }
+
+    fun ollamaPsText(running: List<kotllm.client.OllamaRunningModel>): String {
+        if (running.isEmpty()) return "no models currently loaded in memory"
+        val sb = StringBuilder("loaded models (${running.size}):\n")
+        val nameW = maxOf(5, running.maxOf { it.name.length })
+        sb.append(
+            Ansi.Color.DarkGray.on(
+                "  %-${nameW}s  %9s  %12s  %9s  %s".format("model", "size", "vram", "context", "expires")
+            )
+        ).append('\n')
+        running.forEach { m ->
+            val size = kotllm.client.OllamaApi.formatBytes(m.sizeBytes)
+            val vram = if (m.sizeVramBytes > 0L) {
+                val pct = m.vramPercent?.let { " ($it%)" } ?: ""
+                "${kotllm.client.OllamaApi.formatBytes(m.sizeVramBytes)}$pct"
+            } else "CPU"
+            val ctx = m.contextLength?.let { kotllm.util.TokenLedger.commas(it) } ?: "-"
+            val exp = m.expiresAt?.take(19)?.replace('T', ' ') ?: "-"
+            sb.append("  %-${nameW}s  %9s  %12s  %9s  %s\n".format(m.name, size, vram, ctx, exp))
+        }
+        return sb.toString().trimEnd('\r', '\n')
     }
 
     /** Aliases, and anything wrong with them.

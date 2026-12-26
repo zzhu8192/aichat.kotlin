@@ -9,7 +9,26 @@ import kotlinx.serialization.json.*
 
 data class ToolCall(val id: String, val name: String, val arguments: String)
 
-data class Usage(val promptTokens: Int, val completionTokens: Int, val totalTokens: Int) {
+/** Native provider timing telemetry (nanoseconds), populated by endpoints like
+  * Ollama's `/api/chat` that report model load, prompt-eval, and generation
+  * durations separately. */
+data class ProviderTiming(
+    val totalDurationNs: Long? = null,
+    val loadDurationNs: Long? = null,
+    val promptEvalDurationNs: Long? = null,
+    val evalDurationNs: Long? = null
+) {
+    val loadDurationMs: Long? get() = loadDurationNs?.let { it / 1_000_000L }
+    val promptEvalDurationMs: Long? get() = promptEvalDurationNs?.let { it / 1_000_000L }
+    val evalDurationMs: Long? get() = evalDurationNs?.let { it / 1_000_000L }
+}
+
+data class Usage(
+    val promptTokens: Int,
+    val completionTokens: Int,
+    val totalTokens: Int,
+    val timing: ProviderTiming? = null
+) {
     companion object {
         fun decode(v: JsonElement): Usage? = when {
             v is JsonObject -> {
@@ -181,7 +200,14 @@ data class ChatRequest(
       *
       * Absent means "send nothing", which is not `none`: one lets the provider
       * apply its default, the other asks it not to think. */
-    val reasoningEffort: String? = null
+    val reasoningEffort: String? = null,
+    /** Ollama native `/api/chat` options; ignored by OpenAI/Databricks/Azure
+      * `encode()`. */
+    val numCtx: Int? = null,
+    val keepAlive: String? = null,
+    val noTruncate: Boolean = false,
+    val thinkSupported: Boolean? = null,
+    val thinkLevels: List<String>? = null
 ) {
     fun encode(): JsonObject = buildJsonObject {
         put("model", model)
@@ -238,7 +264,10 @@ data class ChatResponse(
     val message: Message,
     val finishReason: String? = null,
     val usage: Usage? = null,
-    val model: String? = null
+    val model: String? = null,
+    /** True when a streamed native response ended before the server sent a
+      * terminal completion frame (and the user did not abort it). */
+    val incomplete: Boolean = false
 ) {
     val text: String
         get() = message.text

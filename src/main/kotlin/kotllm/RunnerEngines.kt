@@ -180,7 +180,7 @@ abstract class RunnerEngines(initialConfig: Config, initialQuiet: Boolean) {
         }
 
     /** Releases the interpreter if one was ever started. */
-    fun close() {
+    open fun close() {
         synchronized(this) {
             engineOpt?.close()
             engineOpt = null

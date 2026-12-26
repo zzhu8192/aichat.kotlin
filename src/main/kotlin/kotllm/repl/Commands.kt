@@ -55,6 +55,7 @@ object Commands : CommandReports {
         ReplCommand("/tools", "Show Scala tools from config/tools, or recompile them"),
         ReplCommand("/bg", "Run a prompt in the background, or list background turns"),
         ReplCommand("/model", "Switch LLM model"),
+        ReplCommand("/ollama", "Inspect or configure Ollama; see /ollama for subcommands"),
         ReplCommand("/prompt", "Set, show or clear the system prompt; 'full' shows what is injected"),
         ReplCommand("/set", "Modify a runtime setting"),
         ReplCommand("/file", "Send files, directories, URLs or `commands` as input"),
@@ -344,17 +345,53 @@ object Commands : CommandReports {
                 // machine where a local server is not running it would be a hang.
                 "discover" -> {
                     runner.config.discoverableClients.forEach { c ->
-                        kotllm.client.Models.list(c).fold(
-                            onErr = { e ->
-                                // A local server being down is routine, so this is a report
-                                // rather than a failure: the other clients still answer.
-                                warn("${c.id()}: $e")
-                            },
-                            onOk = { names ->
-                                println("${c.id()} (${c.apiBase})")
-                                names.forEach { n -> println("  ${c.id()}:$n") }
-                            }
-                        )
+                        val isOllamaClient =
+                            kotllm.client.Provider.infer(c.kind, c.apiBase) == kotllm.client.Provider.Ollama
+                        if (isOllamaClient) {
+                            kotllm.client.OllamaApi.tags(c).fold(
+                                onErr = {
+                                    // Fallback to /v1/models if /api/tags is unavailable.
+                                    kotllm.client.Models.list(c).fold(
+                                        onErr = { e -> warn("${c.id()}: $e") },
+                                        onOk = { names ->
+                                            println("${c.id()} (${c.apiBase})")
+                                            names.forEach { n -> println("  ${c.id()}:$n") }
+                                        }
+                                    )
+                                },
+                                onOk = { entries ->
+                                    val chatModels = entries.filterNot { it.isLikelyEmbedding }
+                                    val hidden = entries.size - chatModels.size
+                                    val root = kotllm.config.ClientConfig.ollamaRoot(c.apiBase)
+                                    val suffix = if (hidden > 0) " ($hidden embedding model(s) hidden)" else ""
+                                    println("${c.id()} ($root)$suffix")
+                                    val shown = if (chatModels.isNotEmpty()) chatModels else entries
+                                    val width = shown.maxOfOrNull { "${c.id()}:${it.name}".length } ?: 0
+                                    shown.forEach { m ->
+                                        val id = "${c.id()}:${m.name}"
+                                        val meta = listOfNotNull(
+                                            m.parameterSize,
+                                            m.quantizationLevel,
+                                            if (m.sizeBytes > 0L) kotllm.client.OllamaApi.formatBytes(m.sizeBytes) else null
+                                        ).joinToString("  ")
+                                        if (meta.isNotEmpty()) println("  ${id.padEnd(width)}  ${dim(meta)}")
+                                        else println("  $id")
+                                    }
+                                }
+                            )
+                        } else {
+                            kotllm.client.Models.list(c).fold(
+                                onErr = { e ->
+                                    // A local server being down is routine, so this is a report
+                                    // rather than a failure: the other clients still answer.
+                                    warn("${c.id()}: $e")
+                                },
+                                onOk = { names ->
+                                    println("${c.id()} (${c.apiBase})")
+                                    names.forEach { n -> println("  ${c.id()}:$n") }
+                                }
+                            )
+                        }
                     }
                     ReplOutcome.Continue
                 }
@@ -367,6 +404,11 @@ object Commands : CommandReports {
                     ReplOutcome.Continue
                 }
             }
+        }
+
+        "/ollama" -> {
+            ollama(runner, args, overlay)
+            ReplOutcome.Continue
         }
 
         "/prompt" -> {
@@ -515,6 +557,152 @@ object Commands : CommandReports {
 
     val ragSubcommands: List<String> =
         listOf("index", "reindex", "use", "off", "drop", "describe", "inject", "search")
+
+    val ollamaSubcommands: List<String> =
+        listOf("status", "info", "ps", "context", "keepalive", "api", "warmup", "preload", "unload", "refresh")
+
+    /** Inspects and controls an Ollama endpoint (`/api/show`, `/api/ps`,
+     * `num_ctx`, `keep_alive`, native vs OpenAI transport, warmup, unload). */
+    private fun ollama(runner: Runner, args: String?, overlay: (List<String>) -> Boolean) {
+        if (!runner.isOllama) {
+            warn("active model '${runner.target.id()}' is not on an Ollama endpoint")
+            val ollamaClients = runner.config.clients.filter {
+                kotllm.client.Provider.infer(it.kind, it.apiBase) == kotllm.client.Provider.Ollama
+            }
+            if (ollamaClients.isNotEmpty()) {
+                println(
+                    dim(
+                        "configured Ollama client(s): ${ollamaClients.joinToString(", ") { it.id() }} " +
+                            "-- switch with '/model <client>:<model>'"
+                    )
+                )
+            }
+            return
+        }
+
+        val (sub, rest) = args?.trim()?.split(Regex("\\s+"), limit = 2)?.let { parts ->
+            when (parts.size) {
+                1 -> parts[0].lowercase() to ""
+                2 -> parts[0].lowercase() to parts[1].trim()
+                else -> "" to ""
+            }
+        } ?: ("" to "")
+
+        when (sub) {
+            "", "status" -> {
+                val report = ollamaStatusText(runner)
+                if (!overlay(report.lines())) println(report)
+            }
+
+            "info" -> {
+                val modelName = rest.takeIf { it.isNotEmpty() }
+                runner.fetchOllamaInfo(modelName, forceRefresh = true).fold(
+                    onErr = { e -> warn(e) },
+                    onOk = { info -> println(ollamaInfoText(info, runner)) }
+                )
+            }
+
+            "ps" -> {
+                kotllm.client.OllamaApi.ps(runner.target.client).fold(
+                    onErr = { e -> warn(e) },
+                    onOk = { running -> println(ollamaPsText(running)) }
+                )
+            }
+
+            "context", "ctx" -> {
+                if (rest.isEmpty()) {
+                    val (ctx, source) = runner.effectiveOllamaNumCtx()
+                    println("num_ctx: ${ctx?.let { kotllm.util.TokenLedger.commas(it) } ?: "server default"} ($source)")
+                    println(dim("usage: /ollama context <tokens|auto>"))
+                } else if (rest.lowercase() in listOf("auto", "default", "reset", "-")) {
+                    runner.setOllamaContext(null)
+                    val (ctx, source) = runner.effectiveOllamaNumCtx()
+                    println("num_ctx reset to ${ctx?.let { kotllm.util.TokenLedger.commas(it) } ?: "server default"} ($source)")
+                } else {
+                    val v = rest.toIntOrNull()?.takeIf { it > 0 }
+                    if (v == null) warn("usage: /ollama context <positive integer|auto>")
+                    else {
+                        runner.setOllamaContext(v)
+                        val maxNative = runner.cachedOllamaInfo()?.contextLength
+                        println("num_ctx set to ${kotllm.util.TokenLedger.commas(v)} for this session")
+                        if (maxNative != null && v > maxNative) {
+                            warn("requested num_ctx ($v) exceeds model native context ($maxNative)")
+                        }
+                    }
+                }
+            }
+
+            "keepalive", "keep_alive" -> {
+                if (rest.isEmpty()) {
+                    val ka = runner.effectiveOllamaConfig.keepAlive ?: "(server default)"
+                    println("keep_alive: $ka")
+                    println(dim("usage: /ollama keepalive <5m|30m|1h|-1|0|default>"))
+                } else if (rest.lowercase() in listOf("default", "reset", "-")) {
+                    runner.setOllamaKeepAlive(null)
+                    println("keep_alive reset to server default")
+                } else {
+                    runner.setOllamaKeepAlive(rest)
+                    println("keep_alive set to $rest for this session")
+                }
+            }
+
+            "api" -> {
+                if (rest.isEmpty()) {
+                    val mode = if (runner.isNativeOllama) "native (/api/chat)" else "openai (/v1/chat/completions)"
+                    println("ollama api: $mode")
+                    println(dim("usage: /ollama api native|openai"))
+                } else {
+                    val parsed = kotllm.config.OllamaConfig.parseApiMode(rest)
+                    if (parsed == null) warn("usage: /ollama api native|openai")
+                    else {
+                        runner.setOllamaApiMode(parsed).fold(
+                            onErr = { e -> warn(e) },
+                            onOk = {
+                                val mode = if (parsed) "native (/api/chat)" else "openai (/v1/chat/completions)"
+                                println("ollama api switched to $mode")
+                            }
+                        )
+                    }
+                }
+            }
+
+            "warmup", "preload" -> {
+                val modelName = rest.takeIf { it.isNotEmpty() }
+                val targetName = modelName ?: runner.target.model.name
+                println(dim("warming up $targetName..."))
+                runner.warmupOllamaNow(modelName).fold(
+                    onErr = { e -> warn(e) },
+                    onOk = { res ->
+                        val load = res.loadDurationMs?.let { " in ${kotllm.util.TokenLedger.seconds(it)}" } ?: ""
+                        val ctx = res.numCtx?.let { " (num_ctx ${kotllm.util.TokenLedger.commas(it)})" } ?: ""
+                        println("warmed up ${res.model}$load$ctx")
+                    }
+                )
+            }
+
+            "unload" -> {
+                val modelName = rest.takeIf { it.isNotEmpty() }
+                val targetName = modelName ?: runner.target.model.name
+                runner.unloadOllamaNow(modelName).fold(
+                    onErr = { e -> warn(e) },
+                    onOk = { println("unloaded $targetName from memory") }
+                )
+            }
+
+            "refresh" -> {
+                runner.clearOllamaCache()
+                runner.fetchOllamaInfo(forceRefresh = true).fold(
+                    onErr = { e -> warn(e) },
+                    onOk = { info ->
+                        println("refreshed metadata for ${info.name}")
+                        println(ollamaInfoText(info, runner))
+                    }
+                )
+            }
+
+            else -> warn("unknown /ollama subcommand '$sub'; usage: /ollama [${ollamaSubcommands.joinToString("|")}]")
+        }
+    }
 
     /** Retrieval over an indexed folder.
      *

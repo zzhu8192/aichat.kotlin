@@ -227,7 +227,8 @@ data class Config(
       * made every Runner spec depend on that file -- the same hazard
       * `TestIsolation` was written for, arriving by a new route. */
     val chatAgent: String? = null,
-    val raw: Conf
+    val raw: Conf,
+    val ollama: OllamaConfig = OllamaConfig.default
 ) {
 
     /** Tools are only offered when function calling is on AND something is
@@ -425,7 +426,8 @@ data class Config(
         }
 
         fun fromConf(c: Conf): Config {
-            val parsedClients = c.subs("clients").map { ClientConfig.from(it) }
+            val topOllama = OllamaConfig.fromTopLevel(c)
+            val parsedClients = c.subs("clients").map { ClientConfig.from(it, topOllama) }
             val clients = parsedClients.mapNotNull { it.orNull() }
             // A malformed client entry should not take down a config that has other
             // working ones; surface it and carry on.
@@ -588,7 +590,8 @@ data class Config(
                 ),
                 sourcePath = null,
                 chatAgent = null,
-                raw = c
+                raw = c,
+                ollama = topOllama
             )
         }
     }

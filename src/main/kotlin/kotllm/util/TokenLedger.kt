@@ -25,13 +25,21 @@ data class TurnMetrics(
       * whole session by whatever happens to be selected at report time would
       * be wrong in both directions. Defaulted so every existing positional
       * construction still compiles. */
-    val local: Boolean = false
+    val local: Boolean = false,
+    /** Optional native timing from Ollama's `/api/chat` response (milliseconds). */
+    val loadDurationMs: Long? = null,
+    val promptEvalDurationMs: Long? = null,
+    val evalDurationMs: Long? = null
 ) {
   fun totalTokens(): Int = promptTokens + completionTokens
 
-  /** Output tokens per second, excluding the wait for the first token so this
-    * measures generation speed rather than queueing. */
+  /** Output tokens per second. Prefers the provider's own `eval_duration` when
+    * present (Ollama `/api/chat`), otherwise excludes time-to-first-token so
+    * this measures generation speed rather than queueing or model loading. */
   fun outputTokensPerSecond(): Double? {
+    if (evalDurationMs != null && evalDurationMs > 0L && completionTokens > 0) {
+      return completionTokens * 1000.0 / evalDurationMs
+    }
     val generating = latencyMs - (timeToFirstTokenMs ?: 0L)
     return if (generating > 0 && completionTokens > 0) {
       completionTokens * 1000.0 / generating
@@ -39,6 +47,14 @@ data class TurnMetrics(
       null
     }
   }
+
+  /** Prompt evaluation tokens per second, when reported natively by the server. */
+  fun promptTokensPerSecond(): Double? =
+    if (promptEvalDurationMs != null && promptEvalDurationMs > 0L && promptTokens > 0) {
+      promptTokens * 1000.0 / promptEvalDurationMs
+    } else {
+      null
+    }
 }
 
 /** What one executed tool call cost.

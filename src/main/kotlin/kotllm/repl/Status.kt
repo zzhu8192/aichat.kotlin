@@ -53,7 +53,7 @@ object Status {
         // not counted, which after `/empty`, `/compact` or any reply it has not.
         runner.contextSize?.let { ctx ->
             val note = if (ctx.measured) "" else "  (projected)"
-            val max = target.model.maxInputTokens
+            val max = runner.effectiveMaxInputTokens
             if (max != null && max > 0) {
                 val fraction = ctx.tokens.toDouble() / max
                 row(
@@ -183,8 +183,17 @@ object Status {
         ledger.averageTimeToFirstTokenMs()?.let { ttft ->
             row("first token", "avg ${TokenLedger.seconds(ttft)}")
         }
-        ledger.all().lastOrNull()?.outputTokensPerSecond()?.let { tps ->
-            row("throughput", "%.0f tok/s output (last turn)".format(tps))
+        val lastTurn = ledger.all().lastOrNull()
+        lastTurn?.outputTokensPerSecond()?.let { tps ->
+            val nativeTag = if (lastTurn.evalDurationMs != null) " (native eval)" else " (last turn)"
+            row("throughput", "%.1f tok/s output$nativeTag".format(tps))
+        }
+        lastTurn?.promptTokensPerSecond()?.let { ptps ->
+            row("prompt eval", "%.1f tok/s input (last turn)".format(ptps))
+        }
+        val lastLoadMs = lastTurn?.loadDurationMs
+        if (lastLoadMs != null && lastLoadMs >= 50L) {
+            row("model load", "${TokenLedger.seconds(lastLoadMs)} (last turn)")
         }
 
         // ---- rate limit window ----

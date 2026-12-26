@@ -1,6 +1,7 @@
 package kotllm
 
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 
 import kotlinx.serialization.json.*
 
@@ -8,8 +9,10 @@ import kotllm.client.*
 import kotllm.compact.CompactionOutcome
 import kotllm.compact.Compactor
 import kotllm.config.ChatSearch
+import kotllm.config.ClientConfig
 import kotllm.config.Config
 import kotllm.config.ModelTarget
+import kotllm.config.OllamaConfig
 import kotllm.config.Paths
 import kotllm.config.ReasoningDisplay
 import kotllm.config.Session
@@ -256,19 +259,19 @@ class Runner(
                     "Add '$missing' to ${configRef.sourcePath ?: Paths.configFile()} to let the model run code."
         }
 
-    /** Said once at startup when an Ollama endpoint has no declared context
-      * window: Ollama runs every model at its own window and **silently truncates**
-      * a longer prompt, which compaction, the context gauge and `read_to_var` all
-      * then reason about wrongly. `num_ctx` is deliberately not sent to fix it --
-      * see docs/clients.md. */
+    /** Said once at startup when an Ollama endpoint on `/v1` has no declared
+      * context window: on `/v1` Ollama runs at its own window and **silently
+      * truncates** a longer prompt. Native `/api/chat` manages `num_ctx` and
+      * `truncate: false` directly, so no hint is needed there. */
     val contextHint: String?
         get() {
-            if (Provider.infer(targetRef.client.kind, targetRef.client.apiBase) != Provider.Ollama) return null
-            if (targetRef.model.maxInputTokens != null) return null
-            return "${targetRef.model.name} is on an Ollama endpoint with no max_input_tokens set. " +
+            if (!isOllama) return null
+            if (effectiveOllamaConfig.nativeApi) return null
+            if (effectiveMaxInputTokens != null) return null
+            return "${targetRef.model.name} is on an Ollama /v1 endpoint with no max_input_tokens set. " +
                 "Ollama truncates a long prompt silently at its own window, and kotllm cannot " +
-                "see that happen. Set max_input_tokens for the model, and set the server to match " +
-                "(OLLAMA_CONTEXT_LENGTH, or PARAMETER num_ctx in a Modelfile)."
+                "see that happen. Switch to native API ('/ollama api native'), or set max_input_tokens " +
+                "for the model and match the server (OLLAMA_CONTEXT_LENGTH, or PARAMETER num_ctx in a Modelfile)."
         }
 
     /** Printed rather than pinned in the footer: both are prose about a config
@@ -389,14 +392,217 @@ class Runner(
         configRef = f(configRef)
     }
 
+    /** Per-session Ollama overrides and cached `/api/show` metadata. */
+    private data class ShowEntry(val info: OllamaModelInfo?)
+
+    private var ollamaNumCtxOverride: Int? = null
+    private var ollamaKeepAliveOverride: String? = null
+    private var ollamaKeepAliveCleared: Boolean = false
+    private var ollamaNativeApiOverride: Boolean? = null
+    private val ollamaShowCache = ConcurrentHashMap<String, ShowEntry>()
+
+    val isOllama: Boolean
+        get() = Provider.infer(targetRef.client.kind, targetRef.client.apiBase) == Provider.Ollama
+
+    val effectiveOllamaConfig: OllamaConfig
+        get() {
+            val base = targetRef.client.ollama
+            return base.copy(
+                nativeApi = ollamaNativeApiOverride ?: base.nativeApi,
+                numCtx = ollamaNumCtxOverride ?: base.numCtx,
+                keepAlive = if (ollamaKeepAliveCleared) null else (ollamaKeepAliveOverride ?: base.keepAlive)
+            )
+        }
+
+    val isNativeOllama: Boolean
+        get() = isOllama && effectiveOllamaConfig.nativeApi
+
+    private fun ollamaCacheKey(t: ModelTarget = targetRef): String =
+        "${ClientConfig.ollamaRoot(t.client.apiBase)}|${t.model.name}"
+
+    /** Non-blocking cache read for footer/prompt redraws; never hits the network. */
+    fun cachedOllamaInfo(t: ModelTarget = targetRef): OllamaModelInfo? =
+        ollamaShowCache[ollamaCacheKey(t)]?.info
+
+    /** Queries `/api/show` for the given model (defaulting to the active one)
+      * and updates the session cache. */
+    fun fetchOllamaInfo(modelName: String? = null, forceRefresh: Boolean = false): Outcome<OllamaModelInfo> {
+        if (!isOllama) return err("active endpoint '${targetRef.client.id()}' is not an Ollama server")
+        val name = modelName?.trim()?.takeIf { it.isNotEmpty() } ?: targetRef.model.name
+        val key = "${ClientConfig.ollamaRoot(targetRef.client.apiBase)}|$name"
+        if (!forceRefresh) {
+            ollamaShowCache[key]?.info?.let { return ok(it) }
+        }
+        return OllamaApi.show(targetRef.client, name).also { res ->
+            ollamaShowCache[key] = ShowEntry(res.orNull())
+        }
+    }
+
+    /** Populates `/api/show` once per model when talking to a real [OllamaClient]. */
+    private fun ensureOllamaInfo(): OllamaModelInfo? {
+        if (!isOllama || clientRef !is OllamaClient) return cachedOllamaInfo()
+        val key = ollamaCacheKey()
+        ollamaShowCache[key]?.let { return it.info }
+        val info = OllamaApi.show(targetRef.client, targetRef.model.name, timeoutSeconds = 3).orNull()
+        ollamaShowCache[key] = ShowEntry(info)
+        return info
+    }
+
+    /** Effective `num_ctx` (and why it was chosen) for the active Ollama model. */
+    fun effectiveOllamaNumCtx(): Pair<Int?, String> =
+        OllamaApi.resolveNumCtx(
+            sessionOverride = ollamaNumCtxOverride,
+            modelMaxInput = targetRef.model.maxInputTokens,
+            ollamaCfg = effectiveOllamaConfig,
+            info = cachedOllamaInfo()
+        )
+
+    /** Effective context window: honours runtime overrides and `/api/show`
+      * capped defaults for Ollama, or `max_input_tokens` for other providers. */
+    val effectiveMaxInputTokens: Int?
+        get() = if (isOllama) effectiveOllamaNumCtx().first else targetRef.model.maxInputTokens
+
+    /** Effective vision capability: config `supports_vision` or `/api/show`
+      * `vision` capability for Ollama models. */
+    val effectiveSupportsVision: Boolean
+        get() = targetRef.model.supportsVision || (isOllama && cachedOllamaInfo()?.supportsVision == true)
+
+    fun setOllamaContext(ctx: Int?) {
+        ollamaNumCtxOverride = ctx
+        futilityWarned = false
+    }
+
+    fun setOllamaKeepAlive(keepAlive: String?) {
+        if (keepAlive == null) {
+            ollamaKeepAliveOverride = null
+            ollamaKeepAliveCleared = true
+        } else {
+            ollamaKeepAliveOverride = keepAlive
+            ollamaKeepAliveCleared = false
+        }
+    }
+
+    fun setOllamaApiMode(native: Boolean): Outcome<Unit> {
+        if (!isOllama) return err("active endpoint '${targetRef.client.id()}' is not an Ollama server")
+        val rebuilt = Client.forTarget(targetRef, configRef, nativeOllamaOverride = native)
+            .fold(onErr = { return err(it) }, onOk = { it })
+        ollamaNativeApiOverride = native
+        clientRef = rebuilt
+        return ok(Unit)
+    }
+
+    fun clearOllamaCache() {
+        ollamaShowCache.clear()
+    }
+
+    fun warmupOllamaNow(modelName: String? = null): Outcome<OllamaWarmupResult> {
+        if (!isOllama) return err("active endpoint '${targetRef.client.id()}' is not an Ollama server")
+        val name = modelName?.trim()?.takeIf { it.isNotEmpty() } ?: targetRef.model.name
+        val info = fetchOllamaInfo(name).orNull()
+        val (numCtx, _) = OllamaApi.resolveNumCtx(
+            sessionOverride = if (name == targetRef.model.name) ollamaNumCtxOverride else null,
+            modelMaxInput = targetRef.client.model(name)?.maxInputTokens,
+            ollamaCfg = effectiveOllamaConfig,
+            info = info
+        )
+        val prompt = if (name == targetRef.model.name) assembledPrompt else null
+        return OllamaApi.warmup(
+            cfg = targetRef.client,
+            model = name,
+            numCtx = numCtx,
+            keepAlive = effectiveOllamaConfig.keepAlive,
+            systemPrompt = prompt
+        )
+    }
+
+    fun unloadOllamaNow(modelName: String? = null): Outcome<Unit> {
+        if (!isOllama) return err("active endpoint '${targetRef.client.id()}' is not an Ollama server")
+        val name = modelName?.trim()?.takeIf { it.isNotEmpty() } ?: targetRef.model.name
+        return OllamaApi.unload(targetRef.client, name)
+    }
+
+    /** Preloads `/api/show` metadata and (when `warmup` is enabled) loads the
+      * active Ollama model off the critical path so the first turn is responsive. */
+    fun warmOllamaInBackground() {
+        if (!isOllama || clientRef !is OllamaClient) return
+        val snapshotTarget = targetRef
+        val snapshotCfg = effectiveOllamaConfig
+        val t = Thread(
+            {
+                try {
+                    val info = OllamaApi.show(snapshotTarget.client, snapshotTarget.model.name, timeoutSeconds = 5).orNull()
+                    ollamaShowCache[ollamaCacheKey(snapshotTarget)] = ShowEntry(info)
+                    if (snapshotCfg.warmup) {
+                        val (numCtx, _) = OllamaApi.resolveNumCtx(
+                            sessionOverride = ollamaNumCtxOverride,
+                            modelMaxInput = snapshotTarget.model.maxInputTokens,
+                            ollamaCfg = snapshotCfg,
+                            info = info
+                        )
+                        OllamaApi.warmup(
+                            cfg = snapshotTarget.client,
+                            model = snapshotTarget.model.name,
+                            numCtx = numCtx,
+                            keepAlive = snapshotCfg.keepAlive,
+                            systemPrompt = null,
+                            timeoutSeconds = 120
+                        )
+                    }
+                } catch (_: Exception) {
+                    // Best-effort warmup: a real turn will report any server failure properly.
+                }
+            },
+            "kotllm-ollama-warmup"
+        )
+        t.isDaemon = true
+        t.start()
+    }
+
     /** Switches model, rebuilding the client since a different model may live
       * behind a different endpoint entirely. */
     fun switchModel(id: String): Outcome<ModelTarget> {
+        val prevTarget = targetRef
+        val prevWasOllama = isOllama
+        val prevUnloadOnSwap = effectiveOllamaConfig.unloadOnSwap
+
         val t = configRef.resolveModel(id).fold(onErr = { e -> return err(e) }, onOk = { it })
-        val c = Client.forTarget(t, configRef).fold(onErr = { e -> return err(e) }, onOk = { it })
+        val isNextOllama = Provider.infer(t.client.kind, t.client.apiBase) == Provider.Ollama
+        val c = Client.forTarget(t, configRef, nativeOllamaOverride = if (isNextOllama) ollamaNativeApiOverride else null)
+            .fold(onErr = { e -> return err(e) }, onOk = { it })
+
         targetRef = t
         clientRef = c
+        futilityWarned = false
+
+        if (prevWasOllama && prevUnloadOnSwap && prevTarget.model.name != t.model.name) {
+            val unloadThread = Thread(
+                {
+                    try {
+                        OllamaApi.unload(prevTarget.client, prevTarget.model.name, timeoutSeconds = 5)
+                    } catch (_: Exception) {
+                    }
+                },
+                "kotllm-ollama-unload"
+            )
+            unloadThread.isDaemon = true
+            unloadThread.start()
+        }
+
+        if (interactive && isOllama && effectiveOllamaConfig.nativeApi) {
+            warmOllamaInBackground()
+        }
+
         return ok(t)
+    }
+
+    override fun close() {
+        if (isOllama && effectiveOllamaConfig.unloadOnExit && clientRef is OllamaClient) {
+            try {
+                OllamaApi.unload(targetRef.client, targetRef.model.name, timeoutSeconds = 3)
+            } catch (_: Exception) {
+            }
+        }
+        super.close()
     }
 
     /** Markdown memories. Reloaded per turn, so editing a memory file in another
@@ -490,8 +696,12 @@ class Runner(
         return head + session.messages() + tail
     }
 
-    fun buildRequest(pendingUser: String?, stream: Boolean): ChatRequest =
-        ChatRequest(
+    fun buildRequest(pendingUser: String?, stream: Boolean): ChatRequest {
+        val native = isNativeOllama
+        val info = if (native) cachedOllamaInfo() else null
+        val ollamaCfg = if (native) effectiveOllamaConfig else null
+        val numCtx = if (native) effectiveOllamaNumCtx().first else null
+        return ChatRequest(
             model = targetRef.model.name,
             messages = messagesToSend(pendingUser),
             temperature = configRef.temperature,
@@ -499,14 +709,25 @@ class Runner(
             maxTokens = configRef.maxTokens,
             stream = stream,
             tools = activeTools.map { it.definition },
-            reasoningEffort = configRef.reasoningEffort.wire
+            reasoningEffort = configRef.reasoningEffort.wire,
+            numCtx = numCtx,
+            keepAlive = ollamaCfg?.keepAlive,
+            noTruncate = ollamaCfg?.noTruncate ?: false,
+            thinkSupported = info?.thinkingSupport,
+            thinkLevels = info?.thinkingLevels
         )
+    }
 
     /** Honouring `supports_vision` is the difference between a clear refusal here
       * and an opaque 400 after uploading a megabyte. The message names the key,
-      * because the default is `false`. */
-    private fun attachable(images: List<Part.Image>): List<Part.Image> =
-        if (images.isEmpty() || targetRef.model.supportsVision) images
+      * because the default is `false`. For Ollama models, `/api/show` is checked
+      * lazily before refusing so vision-capable models work out of the box. */
+    private fun attachable(images: List<Part.Image>): List<Part.Image> {
+        if (images.isEmpty()) return images
+        if (!effectiveSupportsVision && isOllama && clientRef is OllamaClient) {
+            ensureOllamaInfo()
+        }
+        return if (effectiveSupportsVision) images
         else {
             say {
                 System.err.println(
@@ -519,6 +740,7 @@ class Runner(
             }
             emptyList()
         }
+    }
 
     /** Serialised size of a request and how many inline images it carries, with
       * base64 payloads excluded from the count: a data URL is hundreds of thousands
@@ -582,7 +804,7 @@ class Runner(
         if (configRef.userToolsEnabled) userTools.awaitReady()
         return PrettyJson.encodeToString(
             JsonElement.serializer(),
-            elideImageData(buildRequest(text, configRef.stream).encode())
+            elideImageData(clientRef.encodeDryRun(buildRequest(text, configRef.stream)))
         )
     }
 
@@ -733,7 +955,14 @@ class Runner(
             ?: call.arguments
 
     /** A single request/response exchange, gated by the rate limiter. */
-    private fun sendOnce(abort: () -> Boolean): Outcome<ChatResponse> {
+    private fun sendOnce(abort: () -> Boolean, allowOverflowRetry: Boolean = true): Outcome<ChatResponse> {
+        // Populate Ollama /api/show metadata lazily once so capped num_ctx,
+        // compaction thresholds, vision and thinking capabilities are accurate
+        // before the very first request goes out.
+        if (isOllama && clientRef is OllamaClient) {
+            ensureOllamaInfo()
+        }
+
         // Sized from the serialised request, not the message text. `prompt_tokens`
         // counts the tool schemas too -- ~700 tokens once three are declared -- and
         // calibrating on message text alone made the estimator conclude 1.37
@@ -775,13 +1004,41 @@ class Runner(
             // Rejected by the provider still counted against its limit, so keep
             // the reservation rather than releasing it.
             if (l != null && reservation != null) l.settle(reservation, estimated, 0)
+            if (allowOverflowRetry && isOllama && OllamaErrors.isContextOverflow(e)) {
+                val compacted = compactNow()
+                if (compacted is Outcome.Ok && compacted.value.didSomething) {
+                    say {
+                        System.err.println(
+                            Ansi.Color.Yellow.on(
+                                "kotllm: context overflow from Ollama; compacted (${describe(compacted.value)}) and retrying..."
+                            )
+                        )
+                    }
+                    return sendOnce(abort, allowOverflowRetry = false)
+                }
+            }
             session.ledger.recordError()
-            err(e.message ?: "")
+            if (isOllama) {
+                err(
+                    OllamaErrors.friendlyHttpError(
+                        e.status,
+                        e.body,
+                        targetRef.model.name,
+                        ClientConfig.ollamaRoot(targetRef.client.apiBase)
+                    )
+                )
+            } else {
+                err(e.message ?: "")
+            }
         } catch (e: IOException) {
             // Never reached the provider: give the budget back.
             if (l != null && reservation != null) l.release(reservation)
             session.ledger.recordError()
-            err("cannot reach ${targetRef.client.apiBase}: ${e.message ?: e::class.simpleName ?: "IOException"}")
+            if (isOllama) {
+                err(OllamaErrors.friendlyConnectError(ClientConfig.ollamaRoot(targetRef.client.apiBase), e))
+            } else {
+                err("cannot reach ${targetRef.client.apiBase}: ${e.message ?: e::class.simpleName ?: "IOException"}")
+            }
         }
     }
 
@@ -818,13 +1075,14 @@ class Runner(
 
     /** Compacts the history if the projected next request is over the threshold. */
     private fun autoCompactIfNeeded() {
-        if (!compactor.shouldCompact(projectedTokens(), targetRef.model.maxInputTokens)) return
+        val window = effectiveMaxInputTokens
+        if (!compactor.shouldCompact(projectedTokens(), window)) return
 
         // Nothing added since the last attempt, so the outcome would be identical.
         // Without this it compacts every turn once the threshold is crossed.
         if (session.messages().size <= lastCompactedAt) return
 
-        if (!compactor.shouldCompact(fixedOverheadTokens(), targetRef.model.maxInputTokens)) {
+        if (!compactor.shouldCompact(fixedOverheadTokens(), window)) {
             lastCompactedAt = session.messages().size
             compactNow().fold(
                 onErr = { reason ->
@@ -844,7 +1102,7 @@ class Runner(
                     Ansi.Color.Yellow.on(
                         "kotllm: the system prompt and tool schemas alone are ~${fixedOverheadTokens()} " +
                             "tokens, over the compaction threshold for a " +
-                            "${targetRef.model.maxInputTokens?.toString() ?: "?"}-token window. " +
+                            "${window?.toString() ?: "?"}-token window. " +
                             "Compaction cannot help; reduce tools, memories, or use a larger model."
                     )
                 )
@@ -870,6 +1128,7 @@ class Runner(
       * calibrates on observed usage. Never streamed and never tool-enabled:
       * offering tools would invite exploring instead of summarising. */
     private fun summarizeForCompaction(messages: List<Message>): Outcome<String> {
+        val native = isNativeOllama
         val request = ChatRequest(
             model = targetRef.model.name,
             messages = messages,
@@ -877,7 +1136,12 @@ class Runner(
             topP = configRef.topP,
             maxTokens = configRef.maxTokens,
             stream = false,
-            tools = emptyList()
+            tools = emptyList(),
+            numCtx = if (native) effectiveOllamaNumCtx().first else null,
+            keepAlive = if (native) effectiveOllamaConfig.keepAlive else null,
+            // Allow truncation on the summariser itself so compaction can
+            // recover even when the full history overflowed the context window.
+            noTruncate = false
         )
 
         val (chars, imageCount) = measure(request)
@@ -986,7 +1250,10 @@ class Runner(
                 toolCalls = resp.toolCalls.map { it.name },
                 truncated = resp.truncated,
                 aborted = aborted,
-                local = isLocal
+                local = isLocal,
+                loadDurationMs = resp.usage?.timing?.loadDurationMs,
+                promptEvalDurationMs = resp.usage?.timing?.promptEvalDurationMs,
+                evalDurationMs = resp.usage?.timing?.evalDurationMs
             )
         )
     }
@@ -1061,16 +1328,29 @@ class Runner(
         return resp
     }
 
-    /** Two failure modes specific to reasoning models are worth calling out
-      * rather than leaving the user staring at a blank reply. */
+    /** Failure modes specific to reasoning and local models worth calling out
+      * rather than leaving the user staring at a blank or partial reply. */
     private fun warnIfDegenerate(resp: ChatResponse) {
         if (quiet) return
+        if (resp.incomplete) {
+            System.err.println(
+                Ansi.Color.Yellow.on(
+                    "kotllm: stream ended before the server sent a completion marker (reply may be incomplete)."
+                )
+            )
+        }
         // A tool call with no prose is normal, not a degenerate reply.
         if (resp.text.isEmpty() && resp.reasoning.isNotEmpty() && resp.toolCalls.isEmpty())
             System.err.println(
                 Ansi.Color.Yellow.on(
                     "kotllm: the model spent its whole output budget reasoning and returned no answer. " +
                         "Raise max_tokens, or re-ask more narrowly."
+                )
+            )
+        else if (resp.text.isEmpty() && resp.reasoning.isEmpty() && resp.toolCalls.isEmpty())
+            System.err.println(
+                Ansi.Color.Yellow.on(
+                    "kotllm: the model returned an empty reply."
                 )
             )
         else if (resp.truncated)
@@ -1142,6 +1422,13 @@ class Runner(
                     if (k == "url" && url != null && url.startsWith("data:")) {
                         val head = url.take(maxOf(url.indexOf(',') + 1, 24))
                         JsonPrimitive("$head...[${url.length} chars elided]")
+                    } else if (k == "images" && v is JsonArray) {
+                        JsonArray(v.map { el ->
+                            val s = (el as? JsonPrimitive)?.takeIf { it.isString }?.content
+                            if (s != null && s.length > 64) {
+                                JsonPrimitive("${s.take(24)}...[${s.length} chars elided]")
+                            } else el
+                        })
                     } else {
                         elideImageData(v)
                     }

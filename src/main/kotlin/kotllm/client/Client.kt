@@ -98,14 +98,26 @@ interface Client {
         keepGoing: (() -> Boolean)? = null
     ): ChatResponse
 
+    /** What `--dry-run` serialises for this transport. Defaults to the OpenAI
+      * chat-completions shape; native transports (such as Ollama `/api/chat`)
+      * override this so `--dry-run` reflects the actual wire payload. */
+    fun encodeDryRun(req: ChatRequest): JsonObject = req.encode()
+
     companion object {
-        fun forTarget(target: ModelTarget, config: Config): Outcome<Client> =
+        fun forTarget(
+            target: ModelTarget,
+            config: Config,
+            nativeOllamaOverride: Boolean? = null
+        ): Outcome<Client> =
             when (val provider = Provider.infer(target.client.kind, target.client.apiBase)) {
                 Provider.AzureFoundry ->
                     ok(AzureFoundryClient(target.client, config))
-                Provider.Databricks, Provider.GenericOpenAI, Provider.Ollama ->
-                    // One transport for all three: Ollama's `/v1` *is* the OpenAI surface
-                    // this client already speaks.
+                Provider.Ollama -> {
+                    val useNative = nativeOllamaOverride ?: target.client.ollama.nativeApi
+                    if (useNative) ok(OllamaClient(target.client, config))
+                    else ok(DatabricksClient(target.client, config))
+                }
+                Provider.Databricks, Provider.GenericOpenAI ->
                     ok(DatabricksClient(target.client, config))
                 is Provider.Unknown ->
                     err("unknown client type '${provider.kind}' for client '${target.client.id()}'")
@@ -118,16 +130,13 @@ sealed interface Provider {
     data object Databricks : Provider
     data object GenericOpenAI : Provider
 
-    /** Ollama, which speaks OpenAI on `/v1` and is therefore **not** a new
-      * transport.
+    /** Ollama server.
       *
-      * A distinct `Provider` only so three things can differ: the `/v1` suffix is
-      * filled in when the base URL omits it, no api_key is expected, and its
-      * turns are costed as local rather than reported as `unpriced`. The wire
-      * format is the generic one and the client is `DatabricksClient`.
-      *
-      * Deliberately not Ollama's own `/api/chat` -- work on the OpenAI path serves
-      * vLLM, llama.cpp, LM Studio and LocalAI too. See docs/clients.md. */
+      * Defaults to Ollama's native `/api/chat` transport ([OllamaClient]) so
+      * per-request `num_ctx`, `truncate: false` overflow detection, native
+      * `think` toggles, `keep_alive`, and native timing telemetry work out of
+      * the box. Setting `native_api: false` (or `api: openai`) falls back to
+      * `/v1/chat/completions` via [DatabricksClient]. */
     data object Ollama : Provider
 
     data class Unknown(val kind: String) : Provider

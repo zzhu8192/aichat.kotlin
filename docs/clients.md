@@ -107,92 +107,86 @@ completion widget, as the chrome notes explain): `/think` reports `default`, `/t
 `/think` again still reports `low`. And on the wire, through `--dry-run`: no `reasoning_effort`
 key by default, `low` when configured, `none` for `off`.
 
-## Ollama, and why there is no Ollama client
+## Ollama: native `/api/chat` (default) and optional `/v1`
 
-Local models via Ollama, over its **OpenAI-compatible `/v1` surface**. There is no Ollama
-transport, no second codec, and no `/api/chat`.
+Local (or remote) Ollama servers (`type: ollama` or port `:11434`) default to **Ollama's native
+`/api/chat` transport** (`OllamaClient`, NDJSON streaming) while keeping the OpenAI-compatible
+`/v1/chat/completions` transport (`DatabricksClient`) available as an opt-out (`native_api: false`
+or `api: openai`, or `/ollama api openai` at runtime).
 
-**The user asked the right question: why build anything, when Ollama already speaks OpenAI and
-that is what this client is?** The honest answer was that almost nothing needed building. Going
-through what a native client would have bought:
+Moving `Provider.Ollama` to `/api/chat` unlocks controls that Ollama's `/v1` shim does not expose,
+while leaving Databricks, Azure Foundry, and generic OpenAI-compatible endpoints completely
+untouched:
 
-| Claimed benefit of `/api/chat` | Verdict |
-| --- | --- |
-| `/api/tags` model discovery | **Withdrawn.** `/v1/models` is standard and Ollama implements it. |
-| the `thinking` field for the reasoning channel | **Withdrawn.** `/v1` carries it as a sibling field, and the decoder already handled `reasoning_content`. |
-| `keep_alive` | Marginal, and a server-side concern. |
-| `/api/show` context length | Native-only, and it saves writing one config field once. |
-| `num_ctx` | The only one with teeth -- see below. |
+* **Auto-discovered metadata & capabilities (`/api/show`, `/api/tags`).** Fetches native
+  `context_length`, Modelfile `num_ctx`, quantization/parameter info, and `capabilities`
+  (`vision`, `tools`, `thinking`, `embedding`). Vision-capable Ollama models accept images without
+  manual `supports_vision: true`, and `/model discover` filters out embedding-only models.
+* **Explicit capped `num_ctx` per request.** Sends `options.num_ctx` on every `/api/chat` call so
+  Ollama allocates the exact context window shown in the footer and used by compaction. Priority:
+  session override (`/ollama context <n>`) → model `max_input_tokens` → `ollama.num_ctx` →
+  Modelfile `num_ctx` → `min(model_context_length, default_num_ctx_cap)` (default cap `32768`,
+  beating Ollama's 2k/4k fallback without OOMing VRAM on 128k+ models).
+* **Overflow protection (`truncate: false`) with automatic compaction.** Sends `"truncate": false`
+  so Ollama errors instead of silently discarding older messages. On an overflow error, `Runner`
+  runs `compactNow()` and retries the turn once. Older Ollama servers that reject `truncate`
+  degrade cleanly after a single 400.
+* **Native `think` control.** Maps `/think` (`reasoning_effort`) to Ollama's native `think` field
+  (`false` for `none`/`off`, level strings like `"low"|"medium"|"high"` for models declaring
+  `thinking.values` or level-capable families, and `true` for boolean thinking models), gated by
+  `/api/show` capabilities with automatic fallback on 400.
+* **Model residency (`keep_alive`), background warm-up, and unload.** Configurable `keep_alive`
+  (`"5m"`, `"30m"`, `"-1"`, `"0"`), background warm-up on interactive REPL startup and `/model`
+  switch (`warmup: true`), and optional `unload_on_swap` / `unload_on_exit` (`keep_alive: 0`).
+* **Live server / VRAM inspection (`/api/ps`) and native timing.** `/ollama status` and `/ollama ps`
+  show loaded models, VRAM footprint, context length, and expiry. Native `load_duration`,
+  `prompt_eval_duration`, and `eval_duration` flow into `/status` for accurate generation and
+  prompt-eval throughput.
+* **Convenience & reliability.** Respects `OLLAMA_HOST` when `api_base` is omitted, warns on
+  empty or incomplete streams (`done != true`), and surfaces actionable hints (`ollama pull`,
+  `ollama serve`, `/ollama context`).
 
-One marginal benefit, for a second transport with newline-delimited-JSON framing. And the
-generalisation cuts the other way: work on the OpenAI path serves **vLLM, llama.cpp, LM Studio,
-LocalAI and OpenRouter** too, while work on `/api/chat` serves exactly one server. So
-`Provider.Ollama` exists to change three things about an otherwise generic client, and
-`Client.forTarget` hands it `DatabricksClient` like any other OpenAI endpoint.
+### Configuration keys (top-level `ollama:` or per-client)
 
-Worth recording that the case *for* a native client was overstated before it was checked, and one
-claim -- that discovery needed `/api/tags` -- was simply wrong.
+```yaml
+clients:
+- type: ollama
+  name: local
+  # api_base is optional (defaults to OLLAMA_HOST or http://localhost:11434/v1)
+  ollama:
+    native_api: true          # or api: native | openai
+    default_num_ctx_cap: 32768
+    # num_ctx: 65536          # optional fixed override
+    no_truncate: true         # sends truncate: false
+    keep_alive: 30m           # optional residency duration or -1 / 0
+    warmup: true              # background preload on interactive startup / swap
+    unload_on_swap: false
+    unload_on_exit: false
+```
 
-### The four papercuts, which is what actually needed fixing
+### `/ollama` REPL command
 
-- **`type: ollama` was a hard error.** It fell to `Provider.Unknown` and `Client.forTarget`
-  refused, so the user had to know to write `openai-compatible` -- for a server whose entire
-  appeal is needing no setup. Port **11434** also infers it on any host, following the precedent
-  that an explicit azure/databricks kind wins but a URL beats the generic label.
-- **`/v1` is appended to a bare host.** Ollama's own documentation shows `http://localhost:11434`,
-  so that is what gets pasted, and the POST then goes to `/chat/completions` at the root and 404s
-  with nothing explaining why. `api_base` is optional entirely, defaulting to
-  `http://localhost:11434/v1`. An explicit version segment (`/v1`, `/v1beta`) is untouched.
-- **A colon is part of an Ollama model name, and `client:model` was eating it.** `qwen3:27b`
-  parsed as client `qwen3`, model `27b`, and failed with "unknown client 'qwen3'" -- the most
-  ordinary thing a local user can type. The qualified form is now recognised **only when the
-  prefix really names a configured client**, which is exactly the rule `Commands.parse` already
-  uses for a leading slash. An undeclared name also passes through *on an Ollama client only*,
-  since `ollama pull` should not need a config edit; for a configured gateway the model list is
-  fixed, so a name outside it is a typo and the local "unknown model" error is far better than an
-  opaque 404. Two existing tests encoded that and were right to.
-- **A local model is free, not `unpriced`.** `unpriced` means "I could not find a price", which
-  warns that the total is understated by an unknown amount; local means "this cost nothing", which
-  is a fact needing no remedy, and reporting it in amber would train the user to ignore the one
-  signal that matters. `/status` says `local, free` in green, and the footer shows **nothing** --
-  `$0.0000` would waste the one slot the cost element gets. Recorded per turn on `TurnMetrics`,
-  for the same reason the model name is: `/model` can switch from local to hosted mid-session.
-  Derived from the *provider*, never the model name, because a local model can be called `gpt-4o`
-  and a price-table hit would invent a bill for the user's own GPU.
+`/ollama` exposes `status`, `info [model]`, `ps`, `context [n|auto]`, `keepalive [dur|default]`,
+`api [native|openai]`, `warmup [model]` (`preload`), `unload [model]`, and `refresh` — alongside
+automatic integration into `/think`, `/info`, `/status`, and `/model discover`.
 
-### `num_ctx` is deliberately not sent
+### The four Ollama ergonomics (preserved across both `/api/chat` and `/v1`)
 
-**Ollama runs every model at its own configured window regardless of what the model supports, and
-truncates a longer prompt silently** -- no error, no `finish_reason`, nothing in `usage`. kotllm
-is more exposed to that than most clients, because compaction, the context gauge and
-`read_to_var` are all driven by `max_input_tokens`.
+- **`type: ollama` and port `11434`** both infer `Provider.Ollama`, with `api_base` optional
+  (defaulting to `OLLAMA_HOST` or `http://localhost:11434/v1`) and no `api_key` required.
+- **`/v1` vs root normalisation.** Both `http://host:11434` and `http://host:11434/v1` work
+  seamlessly: `ClientConfig.ollamaRoot` strips `/v1` / `/api` for native endpoints while
+  `normaliseOllamaBase` keeps `/v1` for the OpenAI path.
+- **Colons in Ollama tags (`qwen3:27b`).** `client:model` only splits when the prefix matches a
+  configured client; undeclared model names pass through on an Ollama client without editing
+  `config.yaml`.
+- **Local turns are `local, free`, never `unpriced`.** Costing is derived per turn from the
+  provider rather than the model name.
 
-It is still not kotllm's to set. `num_ctx` allocates GPU memory, and a chat client quietly
-changing a server's memory footprint per request is the wrong layer -- it is also settable only on
-the native API, which is the one remaining argument for building one. So the hazard is **named
-once at startup** instead, whenever an Ollama model has no `max_input_tokens`, pointing at
-`OLLAMA_CONTEXT_LENGTH` or a Modelfile `num_ctx`. The user applies it once and every client of
-that server benefits. `Runner.startupHints` carries it alongside the tool hint, printed in both
-the REPL and single-hit mode rather than pinned, because both are prose about a config file.
+### Generic improvements kept on the `/v1` path
 
-### Two improvements that are generic on purpose
-
-- **`client/Models.kt`: `GET /v1/models`.** Written against the standard endpoint, so
-  `/model discover` and `--list-models --discover` work for every OpenAI-compatible server. Never
-  called unless asked -- discovery on startup would put a round trip in front of `--version`, and
-  a hang in front of the prompt when a local server is down -- and an unreachable server is a
-  reported reason, never an empty list that reads as "you have no models". No capability guessing:
-  the endpoint returns ids and nothing else, so a discovered model gets `ModelConfig.synthetic`
-  and anything declared in config wins. Inventing a context window here would feed a wrong number
-  straight into compaction.
-- **Three spellings of the reasoning channel.** `reasoning_content` was already handled on both
-  the blocking and streaming paths; Ollama uses `thinking`, and some servers a bare `reasoning`.
-  All three now decode to `Part.Reasoning`, from one list shared by `Message.decode` and
-  `Chunk.decode`. The cost of missing one is a model's chain-of-thought rendered as its answer.
-
-Verified end to end against a stub on port 11434, since this machine has no Ollama: no `api_base`
-at all resolved to the default and answered; `qwen3:27b` resolved as a model name; `thinking`
-landed in the reasoning channel; no `Authorization` header was sent (the stub asserts it);
-`--list-models --discover` returned both installed models; and the context hint fired with
-`max_input_tokens` unset and went silent once set.
+- **`client/Models.kt`: `GET /v1/models`** remains the fallback and standard discovery path for
+  vLLM, llama.cpp, LM Studio, LocalAI, and hosted gateways.
+- **Three spellings of the reasoning channel** (`reasoning_content`, `thinking`, `reasoning`) are
+  decoded on both `/v1` and `/api/chat`.
 

@@ -102,6 +102,15 @@ class ReplCompleter(
                     "describe" -> listOf("-")
                     else -> emptyList()
                 }
+            "/ollama" ->
+                if (position == 1) Commands.ollamaSubcommands
+                else when (first) {
+                    "api" -> listOf("native", "openai")
+                    "context", "ctx" -> listOf("auto", "8192", "16384", "32768", "65536", "131072")
+                    "keepalive", "keep_alive" -> listOf("default", "0", "5m", "15m", "30m", "1h", "-1")
+                    "info", "warmup", "preload", "unload" -> models()
+                    else -> emptyList()
+                }
             else -> emptyList()
         }
 

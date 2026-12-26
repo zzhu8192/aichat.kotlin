@@ -196,4 +196,13 @@ class CompleterTest {
         completionsFor("/prompt full ").shouldBeEmpty()
         completionsFor("/prompt be terse ").shouldBeEmpty()
     }
+
+    @Test fun `ollama subcommands and their arguments complete`() {
+        completionsFor("/") shouldContain "/ollama"
+        completionsFor("/ollama ") shouldContainExactlyInAnyOrder Commands.ollamaSubcommands
+        completionsFor("/ollama api ") shouldContainAll listOf("native", "openai")
+        completionsFor("/ollama context ") shouldContainAll listOf("auto", "32768")
+        completionsFor("/ollama keepalive ") shouldContainAll listOf("default", "-1", "30m")
+        completionsFor("/ollama info ", models = listOf("local:qwen3:8b")) shouldContain "local:qwen3:8b"
+    }
 }

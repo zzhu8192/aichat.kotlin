@@ -138,7 +138,7 @@ object Prompt {
         // it without a turn happening, and reading a stale number is exactly the
         // moment the footer is consulted.
         runner.contextSize?.let { ctx ->
-            val max = target.model.maxInputTokens
+            val max = runner.effectiveMaxInputTokens
             elements += if (max != null && max > 0) {
                 val pct = ctx.percentOf(max)
                 val text = "${TokenLedger.compact(ctx.tokens.toLong())}/${TokenLedger.compact(max.toLong())} ctx ($pct%)"

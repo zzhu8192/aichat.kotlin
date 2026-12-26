@@ -1,5 +1,8 @@
 package kotllm.repl
 
+import java.util.function.BiFunction
+
+import org.jline.reader.Candidate
 import org.jline.reader.LineReader
 import org.jline.reader.impl.LineReaderImpl
 import org.jline.terminal.Terminal
@@ -37,6 +40,28 @@ class ReplLineReader(
     }
 
     private var menuWasOpen = false
+
+    /** Caps single-column candidate lists (such as the `/` command menu) so
+     * they never exceed the available terminal height and trigger JLine's
+     * blocking "do you wish to see all N possibilities?" prompt, which would
+     * otherwise swallow the user's next keystroke (e.g. Backspace or the first
+     * letter of a command) on a standard 24-row terminal. */
+    override fun doList(
+        possible: MutableList<Candidate>,
+        completed: String?,
+        runLoop: Boolean,
+        escaper: BiFunction<CharSequence, Boolean, CharSequence>?,
+        doMenu: Boolean
+    ): Boolean {
+        val maxLines = size.rows - Chrome.PromptRows - 1
+        val fitted =
+            if (maxLines > 0 && possible.size > maxLines && possible.any { it.descr() != null }) {
+                possible.take(maxLines).toMutableList()
+            } else {
+                possible
+            }
+        return super.doList(fitted, completed, runLoop, escaper, doMenu)
+    }
 
     override fun redisplay(flush: Boolean) {
         if (menuWasOpen && post == null) {

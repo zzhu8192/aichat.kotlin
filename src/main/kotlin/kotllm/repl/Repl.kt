@@ -198,6 +198,10 @@ class Repl(
     private val spawner = Spawner(bgTurns) { runner.forkBackground() }
 
     fun run() {
+        // Off the critical path: fetch /api/show metadata and warm up the
+        // local Ollama model in the background while the user reads the prompt.
+        if (runner.isNativeOllama) runner.warmOllamaInBackground()
+
         // Order matters: the pinned rows are reserved first, the screen is then
         // scrolled so the input line starts directly above them, and anything
         // printed comes last -- docking scrolls, so a print before it is gone.

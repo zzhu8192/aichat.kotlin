@@ -56,13 +56,27 @@ class OllamaTest {
 
   // ---- recognising it ----------------------------------------------------
 
-  @Test fun `type ollama routes to the generic OpenAI client, not a new transport`() {
+  @Test fun `type ollama defaults to native OllamaClient, with OpenAI v1 available as an option`() {
     Provider.infer("ollama", "http://localhost:11434/v1") shouldBe Provider.Ollama
 
     val target = ModelTarget(ollamaConfig.clients.first(), ModelConfig.synthetic("qwen3:27b"))
     when (val c = Client.forTarget(target, ollamaConfig)) {
-      is Outcome.Ok -> (c.value is DatabricksClient) shouldBe true
+      is Outcome.Ok -> (c.value is OllamaClient) shouldBe true
       is Outcome.Err -> throw AssertionError("expected a client, got ${c.message}")
+    }
+
+    val openaiOptCfg = Config.fromConf(Yaml.loadString(
+      """clients:
+        |- type: ollama
+        |  name: local
+        |  api_base: http://localhost:11434
+        |  api: openai
+        |""".trimMargin()
+    ))
+    val openaiTarget = ModelTarget(openaiOptCfg.clients.first(), ModelConfig.synthetic("qwen3:27b"))
+    when (val c = Client.forTarget(openaiTarget, openaiOptCfg)) {
+      is Outcome.Ok -> (c.value is DatabricksClient) shouldBe true
+      is Outcome.Err -> throw AssertionError("expected DatabricksClient, got ${c.message}")
     }
   }
 
