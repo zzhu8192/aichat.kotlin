@@ -487,9 +487,24 @@ object OllamaErrors {
 
     fun isModelNotFound(status: Int, body: String): Boolean {
         val lower = body.lowercase()
-        return status == 404 || (lower.contains("model") && lower.contains("not found")) ||
-            lower.contains("try pulling it first")
+        return (lower.contains("model") &&
+            (lower.contains("not found") || lower.contains("does not exist"))) ||
+            lower.contains("try pulling it first") ||
+            lower.contains("model_not_found")
     }
+
+    /** True when an HTTP error from `/api/chat` indicates the server does not
+      * implement Ollama's native `/api/chat` route at all (for example an
+      * OpenAI-compatible server such as Muse Inference, vLLM, or llama.cpp
+      * listening on port 11434), rather than a real Ollama server reporting
+      * that the requested model is not installed. */
+    fun isUnsupportedNativeEndpoint(status: Int, body: String): Boolean {
+        if (status != 404 && status != 405 && status != 501) return false
+        return !isModelNotFound(status, body)
+    }
+
+    fun isUnsupportedNativeEndpoint(e: ChatFailure): Boolean =
+        isUnsupportedNativeEndpoint(e.status, e.body)
 
     fun friendlyHttpError(status: Int, body: String, model: String, root: String): String {
         val base = ChatFailure(status, body).message ?: "HTTP $status"

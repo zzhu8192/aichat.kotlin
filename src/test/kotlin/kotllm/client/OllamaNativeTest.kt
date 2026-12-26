@@ -545,7 +545,7 @@ class OllamaNativeTest {
         }
     }
 
-    // ---- 8. Friendly Ollama error hints ------------------------------------
+    // ---- 8. Friendly Ollama error hints & OpenAI-only 11434 fallback -------
 
     @Test fun `friendly errors include actionable ollama pull and ollama serve hints`() {
         val notFound = OllamaErrors.friendlyHttpError(
@@ -556,7 +556,155 @@ class OllamaNativeTest {
         )
         notFound shouldContain "ollama pull foo:7b"
 
+        // Route-not-found from FastAPI / Muse Inference must NOT be misreported as a missing Ollama model.
+        OllamaErrors.isModelNotFound(404, """{"detail":"Not Found"}""") shouldBe false
+        OllamaErrors.isUnsupportedNativeEndpoint(404, """{"detail":"Not Found"}""") shouldBe true
+        OllamaErrors.isUnsupportedNativeEndpoint(405, """{"detail":"Method Not Allowed"}""") shouldBe true
+        OllamaErrors.isUnsupportedNativeEndpoint(501, "Not Implemented") shouldBe true
+        OllamaErrors.isUnsupportedNativeEndpoint(404, """{"error":"model 'foo:7b' not found"}""") shouldBe false
+
+        val routeNotFound = OllamaErrors.friendlyHttpError(
+            404,
+            """{"detail":"Not Found"}""",
+            "glimmer_1_5",
+            "http://127.0.0.1:11434"
+        )
+        routeNotFound shouldNotContain "ollama pull"
+
         val down = OllamaErrors.friendlyConnectError("http://localhost:11434", java.net.ConnectException("Connection refused"))
         down shouldContain "ollama serve"
+    }
+
+    @Test fun `explicit openai-compatible on port 11434 uses OpenAI v1 transport directly`() {
+        val cfg = isolatedConfig(
+            """clients:
+              |- type: openai-compatible
+              |  name: muse
+              |  api_base: http://127.0.0.1:11434/v1
+              |  models:
+              |  - name: glimmer_1_5
+              |- name: unlabelled-local
+              |  api_base: http://127.0.0.1:11434
+              |- type: openai-compatible
+              |  name: forced-native
+              |  api_base: http://127.0.0.1:11434/v1
+              |  api: native
+              |""".trimMargin()
+        )
+
+        val muse = cfg.clients.first { it.id() == "muse" }
+        muse.ollama.nativeApi shouldBe false
+        Provider.infer(muse.kind, muse.apiBase) shouldBe Provider.Ollama
+        (Client.forTarget(ModelTarget(muse, muse.models.first()), cfg).orNull() is DatabricksClient) shouldBe true
+
+        val unlabelled = cfg.clients.first { it.id() == "unlabelled-local" }
+        unlabelled.ollama.nativeApi shouldBe true
+        (Client.forTarget(ModelTarget(unlabelled, ModelConfig.synthetic("qwen3:8b")), cfg).orNull() is OllamaClient) shouldBe true
+
+        val forced = cfg.clients.first { it.id() == "forced-native" }
+        forced.ollama.nativeApi shouldBe true
+        (Client.forTarget(ModelTarget(forced, ModelConfig.synthetic("qwen3:8b")), cfg).orNull() is OllamaClient) shouldBe true
+    }
+
+    @Test fun `type ollama falls back transparently to v1 chat completions against OpenAI-only servers like Muse Inference`() {
+        val sseReply = listOf(
+            """data: {"id":"1","model":"glimmer_1_5","choices":[{"index":0,"delta":{"role":"assistant","content":"I am "},"finish_reason":null}]}""",
+            """data: {"id":"1","model":"glimmer_1_5","choices":[{"index":0,"delta":{"content":"Glimmer 1.5"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":5,"total_tokens":17}}""",
+            "data: [DONE]"
+        ).joinToString("\n\n") + "\n\n"
+        val blockingReply =
+            """{"id":"2","model":"glimmer_1_5","choices":[{"index":0,"message":{"role":"assistant","content":"Blocking ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13}}"""
+
+        withMockOllama({ path, body ->
+            when (path) {
+                "/v1/chat/completions" -> {
+                    val isStream = Json.parseToJsonElement(body).jsonObject["stream"]?.jsonPrimitive?.booleanOrNull == true
+                    200 to (if (isStream) sseReply else blockingReply)
+                }
+                else -> 404 to """{"detail":"Not Found"}"""
+            }
+        }) { root, seen ->
+            val streamCfg = isolatedConfig(
+                """model: glimmer_1_5
+                  |stream: true
+                  |max_retries: 0
+                  |clients:
+                  |- type: ollama
+                  |  name: ollama
+                  |  api_base: $root/v1
+                  |  models:
+                  |  - name: glimmer_1_5
+                  |""".trimMargin()
+            )
+            val runner = Runner.build(streamCfg, null, null, interactive = false).orNull()!!
+            runner.setQuiet(true)
+
+            // First streaming turn hits /api/chat (404 {"detail":"Not Found"}) and falls back to /v1/chat/completions.
+            val r1 = runner.ask("which model are you?")
+            r1.isOk shouldBe true
+            r1.orNull()!!.text shouldBe "I am Glimmer 1.5"
+            r1.orNull()!!.usage?.totalTokens shouldBe 17
+            runner.isNativeOllama shouldBe false
+            runner.isOllamaOpenAiFallback shouldBe true
+            Commands.infoText(runner) shouldContain "openai (/v1/chat/completions, auto-fallback)"
+            runner.dryRun("check") shouldNotContain "\"truncate\""
+
+            val nativeCallsAfterTurn1 = seen.count { it.first == "/api/chat" }
+            nativeCallsAfterTurn1 shouldBe 1
+
+            // Second turn goes directly to /v1/chat/completions without probing /api/chat again.
+            val r2 = runner.ask("again")
+            r2.isOk shouldBe true
+            r2.orNull()!!.text shouldBe "I am Glimmer 1.5"
+            seen.count { it.first == "/api/chat" } shouldBe 1
+            seen.count { it.first == "/v1/chat/completions" } shouldBe 2
+
+            // Blocking path also falls back cleanly on a fresh client.
+            val blockingCfg = isolatedConfig(
+                """model: glimmer_1_5
+                  |stream: false
+                  |max_retries: 0
+                  |clients:
+                  |- type: ollama
+                  |  name: ollama
+                  |  api_base: $root
+                  |  models:
+                  |  - name: glimmer_1_5
+                  |""".trimMargin()
+            )
+            val blockingRunner = Runner.build(blockingCfg, null, null, interactive = false).orNull()!!
+            blockingRunner.setQuiet(true)
+            val r3 = blockingRunner.ask("hello")
+            r3.isOk shouldBe true
+            r3.orNull()!!.text shouldBe "Blocking ok"
+        }
+    }
+
+    @Test fun `real Ollama model-not-found 404 does not fall back and keeps ollama pull hint`() {
+        withMockOllama({ path, _ ->
+            when (path) {
+                "/api/chat" -> 404 to """{"error":"model 'glimmer_1_5' not found, try pulling it first"}"""
+                "/api/show" -> 404 to """{"error":"model 'glimmer_1_5' not found"}"""
+                else -> 500 to "should not be called"
+            }
+        }) { root, seen ->
+            val cfg = isolatedConfig(
+                """model: glimmer_1_5
+                  |stream: true
+                  |max_retries: 0
+                  |clients:
+                  |- type: ollama
+                  |  name: local
+                  |  api_base: $root
+                  |""".trimMargin()
+            )
+            val runner = Runner.build(cfg, null, null, interactive = false).orNull()!!
+            runner.setQuiet(true)
+
+            val res = runner.ask("hello")
+            res.isOk shouldBe false
+            (res as Outcome.Err).message shouldContain "ollama pull glimmer_1_5"
+            seen.none { it.first == "/v1/chat/completions" } shouldBe true
+        }
     }
 }

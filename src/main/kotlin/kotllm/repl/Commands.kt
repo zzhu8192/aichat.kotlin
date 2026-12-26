@@ -347,7 +347,7 @@ object Commands : CommandReports {
                     runner.config.discoverableClients.forEach { c ->
                         val isOllamaClient =
                             kotllm.client.Provider.infer(c.kind, c.apiBase) == kotllm.client.Provider.Ollama
-                        if (isOllamaClient) {
+                        if (isOllamaClient && c.ollama.nativeApi) {
                             kotllm.client.OllamaApi.tags(c).fold(
                                 onErr = {
                                     // Fallback to /v1/models if /api/tags is unavailable.

@@ -256,10 +256,18 @@ data class ClientConfig(
         defaultOllama: OllamaConfig = OllamaConfig.default,
         env: Map<String, String> = System.getenv()
       ): Outcome<ClientConfig> {
-        val kind = c.str("type") ?: "openai-compatible"
+        val rawKind = c.str("type")
+        val kind = rawKind ?: "openai-compatible"
+        val normKind = kind.trim().lowercase()
         val name = c.str("name")
+        // An explicit `type: openai-compatible` / `type: openai` on port 11434
+        // (e.g. Muse Inference, vLLM, or llama.cpp running on Ollama's port)
+        // defaults to the OpenAI `/v1/chat/completions` surface unless the
+        // client explicitly opts into `native_api: true` / `api: native`.
+        val explicitOpenAi =
+          rawKind != null && (normKind == "openai-compatible" || normKind == "openai")
         val isOllama =
-          kind.trim().lowercase() == "ollama" ||
+          normKind == "ollama" ||
             c.str("api_base")?.contains(":11434") == true
 
         val resolvedBase = c.str("api_base") ?: if (isOllama) ollamaBaseFromHost(env["OLLAMA_HOST"]) else null
@@ -268,6 +276,8 @@ data class ClientConfig(
             err("client '${name ?: kind}' is missing required key 'api_base'")
           else -> {
             val extra = c.sub("extra") ?: Conf.empty
+            val ollamaFallback =
+              if (explicitOpenAi) defaultOllama.copy(nativeApi = false) else defaultOllama
             ok(
               ClientConfig(
                 kind = kind,
@@ -282,7 +292,7 @@ data class ClientConfig(
                 readTimeoutSeconds = extra.int("read_timeout") ?: c.int("read_timeout"),
                 rateLimit = RateLimitConfig.from(c, "rate_limit"),
                 apiVersion = extra.str("api_version") ?: c.str("api_version"),
-                ollama = OllamaConfig.fromClient(c, defaultOllama)
+                ollama = OllamaConfig.fromClient(c, ollamaFallback)
               )
             )
           }

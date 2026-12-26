@@ -136,7 +136,7 @@ interface CommandReports {
             val results = runner.config.discoverableClients.map { c ->
                 val isOllamaClient =
                     kotllm.client.Provider.infer(c.kind, c.apiBase) == kotllm.client.Provider.Ollama
-                val listed = if (isOllamaClient) {
+                val listed = if (isOllamaClient && c.ollama.nativeApi) {
                     kotllm.client.OllamaApi.tags(c).fold(
                         onErr = { kotllm.client.Models.list(c) },
                         onOk = { entries ->
@@ -298,10 +298,16 @@ tokens billed     ${billed.promptTokens} in / ${billed.completionTokens} out
 cost (estimated)  ${costLine(runner)}""" + ollamaInfoLines(runner) + aliasLines(runner)
     }
 
+    private fun ollamaApiLabel(runner: Runner): String = when {
+        runner.isNativeOllama -> "native (/api/chat)"
+        runner.isOllamaOpenAiFallback -> "openai (/v1/chat/completions, auto-fallback)"
+        else -> "openai (/v1/chat/completions)"
+    }
+
     private fun ollamaInfoLines(runner: Runner): String {
         if (!runner.isOllama) return ""
         val o = runner.effectiveOllamaConfig
-        val apiMode = if (o.nativeApi) "native (/api/chat)" else "openai (/v1/chat/completions)"
+        val apiMode = ollamaApiLabel(runner)
         val ka = o.keepAlive ?: "(server default)"
         val info = runner.cachedOllamaInfo()
         val caps = info?.capabilities?.takeIf { it.isNotEmpty() }?.sorted()?.joinToString(", ")
@@ -330,7 +336,7 @@ cost (estimated)  ${costLine(runner)}""" + ollamaInfoLines(runner) + aliasLines(
         }
 
         row("server", "$root (${t.client.id()})")
-        row("api", if (o.nativeApi) "native (/api/chat)" else "openai (/v1/chat/completions)")
+        row("api", ollamaApiLabel(runner))
         row("model", t.model.name + (info?.specSummary()?.takeIf { it.isNotEmpty() }?.let { " ($it)" } ?: ""))
         row(
             "num_ctx",

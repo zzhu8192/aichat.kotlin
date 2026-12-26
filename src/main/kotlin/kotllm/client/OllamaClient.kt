@@ -46,14 +46,30 @@ class OllamaClient(private val cfg: ClientConfig, private val config: Config) : 
             .followRedirects(HttpClient.Redirect.NORMAL)
             .build()
 
-    /** Adaptive per-client compatibility flags so older Ollama versions or
-      * boolean-only thinking models degrade gracefully after a single 400. */
+    /** Adaptive per-client compatibility flags so older Ollama versions,
+      * boolean-only thinking models, or OpenAI-compatible servers sharing
+      * port 11434 degrade gracefully without failing the turn. */
     private val serverSupportsTruncate = AtomicBoolean(true)
     private val boolOnlyThinkModels = ConcurrentHashMap.newKeySet<String>()
     private val noThinkModels = ConcurrentHashMap.newKeySet<String>()
+    private val fallbackToOpenAi = AtomicBoolean(false)
+
+    /** True once `/api/chat` returned a route-not-found (404/405/501) and this
+      * client transparently switched to OpenAI `/v1/chat/completions`. */
+    val usingOpenAiFallback: Boolean get() = fallbackToOpenAi.get()
+
+    private val openAiFallback: DatabricksClient by lazy {
+        val openAiBase = ClientConfig.normaliseOllamaBase(
+            if (cfg.apiBase.matches(Regex("(?i).*/api(/chat)?/?$"))) rootUrl else cfg.apiBase
+        )
+        DatabricksClient(cfg.copy(apiBase = openAiBase), config)
+    }
+
+    private class UnsupportedNativeEndpointException : RuntimeException()
 
     override fun encodeDryRun(req: ChatRequest): JsonObject =
-        encodeRequest(
+        if (fallbackToOpenAi.get()) openAiFallback.encodeDryRun(req)
+        else encodeRequest(
             req = req,
             includeTruncate = req.noTruncate && serverSupportsTruncate.get(),
             forceBoolThink = boolOnlyThinkModels.contains(req.model),
@@ -74,81 +90,102 @@ class OllamaClient(private val cfg: ClientConfig, private val config: Config) : 
         return b.build()
     }
 
-    override fun chat(req: ChatRequest): ChatResponse =
-        withAdaptiveFallback(req) { includeTruncate, forceBoolThink, omitThink ->
-            val payload = encodeRequest(req.copy(stream = false), includeTruncate, forceBoolThink, omitThink)
-            Retry(config.maxRetries, onRetry = ::warnRetry) {
-                val resp = http.send(
-                    buildHttpRequest(payload.toString(), sse = false),
-                    HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8)
-                )
-                if (resp.statusCode() / 100 != 2)
-                    throw ChatFailure(resp.statusCode(), resp.body(), retryAfter(resp))
-                decodeBlockingResponse(jsonOllamaChat.parseToJsonElement(resp.body()), req.model)
+    override fun chat(req: ChatRequest): ChatResponse {
+        if (fallbackToOpenAi.get()) return openAiFallback.chat(req)
+        return try {
+            withAdaptiveFallback(req) { includeTruncate, forceBoolThink, omitThink ->
+                val payload = encodeRequest(req.copy(stream = false), includeTruncate, forceBoolThink, omitThink)
+                Retry(config.maxRetries, onRetry = ::warnRetry) {
+                    val resp = http.send(
+                        buildHttpRequest(payload.toString(), sse = false),
+                        HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8)
+                    )
+                    if (resp.statusCode() / 100 != 2) {
+                        if (OllamaErrors.isUnsupportedNativeEndpoint(resp.statusCode(), resp.body())) {
+                            throw UnsupportedNativeEndpointException()
+                        }
+                        throw ChatFailure(resp.statusCode(), resp.body(), retryAfter(resp))
+                    }
+                    decodeBlockingResponse(jsonOllamaChat.parseToJsonElement(resp.body()), req.model)
+                }
             }
+        } catch (_: UnsupportedNativeEndpointException) {
+            fallbackToOpenAi.set(true)
+            openAiFallback.chat(req)
         }
+    }
 
     override fun chatStream(
         req: ChatRequest,
         onEvent: (StreamEvent) -> Unit,
         keepGoing: (() -> Boolean)?
-    ): ChatResponse =
-        withAdaptiveFallback(req) { includeTruncate, forceBoolThink, omitThink ->
-            val payload = encodeRequest(req.copy(stream = true), includeTruncate, forceBoolThink, omitThink)
-            Retry(config.maxRetries, onRetry = ::warnRetry) {
-                val resp = http.send(
-                    buildHttpRequest(payload.toString(), sse = true),
-                    HttpResponse.BodyHandlers.ofLines()
-                )
+    ): ChatResponse {
+        if (fallbackToOpenAi.get()) return openAiFallback.chatStream(req, onEvent, keepGoing)
+        return try {
+            withAdaptiveFallback(req) { includeTruncate, forceBoolThink, omitThink ->
+                val payload = encodeRequest(req.copy(stream = true), includeTruncate, forceBoolThink, omitThink)
+                Retry(config.maxRetries, onRetry = ::warnRetry) {
+                    val resp = http.send(
+                        buildHttpRequest(payload.toString(), sse = true),
+                        HttpResponse.BodyHandlers.ofLines()
+                    )
 
-                if (resp.statusCode() / 100 != 2) {
-                    val body = resp.body().iterator().asSequence().joinToString("\n")
-                    throw ChatFailure(resp.statusCode(), body, retryAfter(resp))
-                }
-
-                val assembler = StreamAssembler()
-                var model: String? = null
-                var sawDone = false
-                var toolCallCounter = 0
-                val shouldContinue = keepGoing ?: { true }
-
-                val iter = resp.body().iterator()
-                while (iter.hasNext() && shouldContinue()) {
-                    val line = iter.next().trim()
-                    if (line.isEmpty()) continue
-                    try {
-                        val json = jsonOllamaChat.parseToJsonElement(line)
-                        val obj = json as? JsonObject ?: continue
-
-                        // Ollama can emit an in-stream error object mid-NDJSON.
-                        val streamErr = (obj["error"] as? JsonPrimitive)?.contentOrNull
-                        if (!streamErr.isNullOrBlank()) {
-                            throw ChatFailure(500, line, "ollama stream error: $streamErr")
+                    if (resp.statusCode() / 100 != 2) {
+                        val body = resp.body().iterator().asSequence().joinToString("\n")
+                        if (OllamaErrors.isUnsupportedNativeEndpoint(resp.statusCode(), body)) {
+                            throw UnsupportedNativeEndpointException()
                         }
-
-                        if (model == null) {
-                            model = (obj["model"] as? JsonPrimitive)?.contentOrNull
-                        }
-                        if ((obj["done"] as? JsonPrimitive)?.booleanOrNull == true) {
-                            sawDone = true
-                        }
-                        val (events, nextCounter) = decodeStreamChunk(obj, toolCallCounter)
-                        toolCallCounter = nextCounter
-                        events.forEach { e ->
-                            assembler.accept(e)
-                            onEvent(e)
-                        }
-                    } catch (e: ChatFailure) {
-                        throw e
-                    } catch (_: Exception) {
-                        // Ignore one malformed NDJSON line rather than aborting a valid reply.
+                        throw ChatFailure(resp.statusCode(), body, retryAfter(resp))
                     }
-                }
 
-                val incomplete = !sawDone && shouldContinue()
-                assembler.result(model ?: req.model).copy(incomplete = incomplete)
+                    val assembler = StreamAssembler()
+                    var model: String? = null
+                    var sawDone = false
+                    var toolCallCounter = 0
+                    val shouldContinue = keepGoing ?: { true }
+
+                    val iter = resp.body().iterator()
+                    while (iter.hasNext() && shouldContinue()) {
+                        val line = iter.next().trim()
+                        if (line.isEmpty()) continue
+                        try {
+                            val json = jsonOllamaChat.parseToJsonElement(line)
+                            val obj = json as? JsonObject ?: continue
+
+                            // Ollama can emit an in-stream error object mid-NDJSON.
+                            val streamErr = (obj["error"] as? JsonPrimitive)?.contentOrNull
+                            if (!streamErr.isNullOrBlank()) {
+                                throw ChatFailure(500, line, "ollama stream error: $streamErr")
+                            }
+
+                            if (model == null) {
+                                model = (obj["model"] as? JsonPrimitive)?.contentOrNull
+                            }
+                            if ((obj["done"] as? JsonPrimitive)?.booleanOrNull == true) {
+                                sawDone = true
+                            }
+                            val (events, nextCounter) = decodeStreamChunk(obj, toolCallCounter)
+                            toolCallCounter = nextCounter
+                            events.forEach { e ->
+                                assembler.accept(e)
+                                onEvent(e)
+                            }
+                        } catch (e: ChatFailure) {
+                            throw e
+                        } catch (_: Exception) {
+                            // Ignore one malformed NDJSON line rather than aborting a valid reply.
+                        }
+                    }
+
+                    val incomplete = !sawDone && shouldContinue()
+                    assembler.result(model ?: req.model).copy(incomplete = incomplete)
+                }
             }
+        } catch (_: UnsupportedNativeEndpointException) {
+            fallbackToOpenAi.set(true)
+            openAiFallback.chatStream(req, onEvent, keepGoing)
         }
+    }
 
     /** Executes a native request, automatically adapting once if the server
       * rejects `truncate` (older Ollama) or `think` (non-thinking or

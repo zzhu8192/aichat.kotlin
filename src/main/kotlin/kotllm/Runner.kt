@@ -266,7 +266,7 @@ class Runner(
     val contextHint: String?
         get() {
             if (!isOllama) return null
-            if (effectiveOllamaConfig.nativeApi) return null
+            if (isNativeOllama) return null
             if (effectiveMaxInputTokens != null) return null
             return "${targetRef.model.name} is on an Ollama /v1 endpoint with no max_input_tokens set. " +
                 "Ollama truncates a long prompt silently at its own window, and kotllm cannot " +
@@ -415,7 +415,16 @@ class Runner(
         }
 
     val isNativeOllama: Boolean
-        get() = isOllama && effectiveOllamaConfig.nativeApi
+        get() {
+            if (!isOllama || !effectiveOllamaConfig.nativeApi) return false
+            val c = clientRef
+            return c !is OllamaClient || !c.usingOpenAiFallback
+        }
+
+    /** True when the active Ollama client tried `/api/chat`, received a
+      * route-not-found response, and transparently fell back to `/v1`. */
+    val isOllamaOpenAiFallback: Boolean
+        get() = (clientRef as? OllamaClient)?.usingOpenAiFallback == true
 
     private fun ollamaCacheKey(t: ModelTarget = targetRef): String =
         "${ClientConfig.ollamaRoot(t.client.apiBase)}|${t.model.name}"
@@ -440,7 +449,7 @@ class Runner(
 
     /** Populates `/api/show` once per model when talking to a real [OllamaClient]. */
     private fun ensureOllamaInfo(): OllamaModelInfo? {
-        if (!isOllama || clientRef !is OllamaClient) return cachedOllamaInfo()
+        if (!isNativeOllama || clientRef !is OllamaClient) return cachedOllamaInfo()
         val key = ollamaCacheKey()
         ollamaShowCache[key]?.let { return it.info }
         val info = OllamaApi.show(targetRef.client, targetRef.model.name, timeoutSeconds = 3).orNull()
@@ -524,14 +533,25 @@ class Runner(
     /** Preloads `/api/show` metadata and (when `warmup` is enabled) loads the
       * active Ollama model off the critical path so the first turn is responsive. */
     fun warmOllamaInBackground() {
-        if (!isOllama || clientRef !is OllamaClient) return
+        if (!isNativeOllama || clientRef !is OllamaClient) return
         val snapshotTarget = targetRef
         val snapshotCfg = effectiveOllamaConfig
         val t = Thread(
             {
                 try {
-                    val info = OllamaApi.show(snapshotTarget.client, snapshotTarget.model.name, timeoutSeconds = 5).orNull()
+                    val showOutcome = OllamaApi.show(snapshotTarget.client, snapshotTarget.model.name, timeoutSeconds = 5)
+                    val info = showOutcome.orNull()
                     ollamaShowCache[ollamaCacheKey(snapshotTarget)] = ShowEntry(info)
+                    // Skip /api/chat warmup if /api/show returned a route-not-found
+                    // (e.g. an OpenAI-compatible server sharing port 11434).
+                    if (showOutcome is Outcome.Err &&
+                        (showOutcome.message.contains("HTTP 404") ||
+                            showOutcome.message.contains("HTTP 405") ||
+                            showOutcome.message.contains("HTTP 501")) &&
+                        !OllamaErrors.isModelNotFound(404, showOutcome.message)
+                    ) {
+                        return@Thread
+                    }
                     if (snapshotCfg.warmup) {
                         val (numCtx, _) = OllamaApi.resolveNumCtx(
                             sessionOverride = ollamaNumCtxOverride,
@@ -596,7 +616,7 @@ class Runner(
     }
 
     override fun close() {
-        if (isOllama && effectiveOllamaConfig.unloadOnExit && clientRef is OllamaClient) {
+        if (isNativeOllama && effectiveOllamaConfig.unloadOnExit && clientRef is OllamaClient) {
             try {
                 OllamaApi.unload(targetRef.client, targetRef.model.name, timeoutSeconds = 3)
             } catch (_: Exception) {
@@ -724,7 +744,7 @@ class Runner(
       * lazily before refusing so vision-capable models work out of the box. */
     private fun attachable(images: List<Part.Image>): List<Part.Image> {
         if (images.isEmpty()) return images
-        if (!effectiveSupportsVision && isOllama && clientRef is OllamaClient) {
+        if (!effectiveSupportsVision && isNativeOllama && clientRef is OllamaClient) {
             ensureOllamaInfo()
         }
         return if (effectiveSupportsVision) images
@@ -959,7 +979,7 @@ class Runner(
         // Populate Ollama /api/show metadata lazily once so capped num_ctx,
         // compaction thresholds, vision and thinking capabilities are accurate
         // before the very first request goes out.
-        if (isOllama && clientRef is OllamaClient) {
+        if (isNativeOllama && clientRef is OllamaClient) {
             ensureOllamaInfo()
         }
 
@@ -1018,7 +1038,7 @@ class Runner(
                 }
             }
             session.ledger.recordError()
-            if (isOllama) {
+            if (isNativeOllama) {
                 err(
                     OllamaErrors.friendlyHttpError(
                         e.status,
@@ -1034,7 +1054,7 @@ class Runner(
             // Never reached the provider: give the budget back.
             if (l != null && reservation != null) l.release(reservation)
             session.ledger.recordError()
-            if (isOllama) {
+            if (isNativeOllama) {
                 err(OllamaErrors.friendlyConnectError(ClientConfig.ollamaRoot(targetRef.client.apiBase), e))
             } else {
                 err("cannot reach ${targetRef.client.apiBase}: ${e.message ?: e::class.simpleName ?: "IOException"}")

@@ -109,10 +109,22 @@ key by default, `low` when configured, `none` for `off`.
 
 ## Ollama: native `/api/chat` (default) and optional `/v1`
 
-Local (or remote) Ollama servers (`type: ollama` or port `:11434`) default to **Ollama's native
-`/api/chat` transport** (`OllamaClient`, NDJSON streaming) while keeping the OpenAI-compatible
-`/v1/chat/completions` transport (`DatabricksClient`) available as an opt-out (`native_api: false`
-or `api: openai`, or `/ollama api openai` at runtime).
+Local (or remote) Ollama servers (`type: ollama`, or unlabelled port `:11434`) default to
+**Ollama's native `/api/chat` transport** (`OllamaClient`, NDJSON streaming) while keeping the
+OpenAI-compatible `/v1/chat/completions` transport (`DatabricksClient`) available as an opt-out
+(`native_api: false` or `api: openai`, or `/ollama api openai` at runtime).
+
+OpenAI-compatible servers that listen on port `11434` without implementing Ollama's native
+`/api/chat` route (such as Muse Inference, vLLM, or llama.cpp) are handled seamlessly in both
+configurations:
+
+* Configuring `type: openai-compatible` (or `type: openai`) on port `11434` defaults directly to
+  `/v1/chat/completions` (unless `native_api: true` / `api: native` is explicitly set on the
+  client), while preserving local free-cost accounting and `/v1` base URL normalisation.
+* Configuring `type: ollama` against an OpenAI-only server automatically falls back to
+  `/v1/chat/completions` on the first route-not-found (`404`/`405`/`501`) from `/api/chat` and
+  stays on `/v1` for the rest of the session — while real Ollama model-not-found errors
+  (`model '...' not found`) still surface the `ollama pull` hint.
 
 Moving `Provider.Ollama` to `/api/chat` unlocks controls that Ollama's `/v1` shim does not expose,
 while leaving Databricks, Azure Foundry, and generic OpenAI-compatible endpoints completely
